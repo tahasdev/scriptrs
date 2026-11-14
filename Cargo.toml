@@ -1,0 +1,19 @@
+[package]
+name = "comet"
+version = "0.1.0"
+edition = "2021"
+description = "Tipli IR'dan idiomatic, deopt-dostu JS ureten derleyici cekirdegi"
+
+[lib]
+name = "comet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "comet"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true

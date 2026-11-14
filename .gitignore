@@ -1,0 +1,6 @@
+/target
+Cargo.lock.bak
+*.log
+
+# gelistirme dongusu betikleri ve ciktilari
+/dev/
