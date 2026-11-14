@@ -18,16 +18,85 @@ cargo run
 cargo test
 ```
 
+Varsayilan akis `docs/examples/demo.rs` dosyasini kisitli Rust sozdiziminden
+okur ve `dev/out/generated.mjs` uretir.
+
+```
+cargo run -- dev/out/generated.mjs
+cargo run -- docs/examples/demo.rs dev/out/generated.mjs
+cargo run -- --ir-demo dev/out/ir-demo.mjs
+node docs/tests/semantics.mjs
+```
+
+`--ir-demo` elle kurulmus IR demosunu kullanir. Iki ciktinin ayni olmasi
+on yuzun mevcut IR'ye dogru indirdigini dogrular.
+
+## On yuz (ilk dilim)
+
+`src/frontend.rs`, `syn` ile kisitli bir Rust sozdizimini mevcut IR'ye indirir.
+Bu bir Rust alt kumesi degil, Rust sozdizimli Comet'tir: ayni yazim farkli
+semantik tasiyabilir.
+
+Desteklenenler:
+
+- `struct` (isimli alanlar, skaler/struct alanlari)
+- `fn` / `pub fn`, skaler ve `&[u8]` / `&[Struct]` parametreleri
+- `let`, `let mut`, basit isim pattern'i, tip anotasyonu
+- atama ve bilesik atama (`+=`, `-=`, `*=`, bitwise ve shift varyantlari)
+- `return`, blok sonu ifadesi
+- `for i in start..end`
+- indeks, alan erisimi, `.len()`, fonksiyon cagrisi
+- struct literal, `as` cast
+- `+ - *`, bitwise `& | ^`, `<< >>`, `<`, `==`
+
+Sinir politikasi fonksiyon attribute'lari ile verilir:
+
+```rust
+#[comet::wrap]
+pub fn mulWrap(a: i32, b: i32) -> i32 { a * b }
+
+#[comet::refine(0, 100)]
+pub fn dbl(x: i32) -> i32 { x + x }
+
+#[comet::trusted]
+pub fn sumPoints(a: &[Point]) -> i32 { /* ... */ }
+```
+
+- `pub fn`: disa aktarilir, varsayilan `Strict`.
+- ozel `fn`: ic fonksiyon, varsayilan `Trusted` (guard yok).
+- `#[comet::wrap]`: tum parametreleri `Wrap` yapar.
+- `#[comet::trusted]`: tum parametreleri `Trusted` yapar.
+- `#[comet::refine(lo, hi)]`: yalnizca tek parametreli fonksiyonda, tam sayi
+  parametresini `Refine(lo, hi)` yapar.
+
+Bu dilimde `if`, `while`, `loop`, `break`, `continue`, `match`, `/`, `%`,
+`&&`, `||`, `>`, `>=`, `!=`, `usize`, `isize`, `i64`, `String`, `Vec`,
+referanslar ve borrow checking yoktur. Negatif islem yalnizca sayi literalinde
+desteklenir; `!x` yoktur. Parametre bazli comet attribute'lari reddedilir;
+politika fonksiyon seviyesindedir. Dizi indeksi yalnizca
+`for i in 0..a.len()` kalibiyla kanitlanir; aksi halde derleme reddedilir.
+
+Ayrintilar: `docs/decisions/0002-restricted-rust-frontend.md`.
+
 ## Yapi
 - `src/types.rs`: tipler ve daraltma kaliplari
 - `src/range.rs`: i128 tabanli aralik analizi
 - `src/ir.rs`: IR ve sinir politikasi (struct tanimlari dahil)
 - `src/emit.rs`: tip kontrolu + JS uretimi + testler
+- `src/frontend.rs`: kisitli Rust sozdizimi -> IR
+- `src/demo.rs`: elle kurulmus IR demosu (`--ir-demo`)
+- `docs/examples/demo.rs`: on yuz ornek kaynagi
 - `docs/`: kararlar ve olcum kayitlari (`docs/README.md`)
 - `docs/tests/`: semantik testler ve bench betikleri
 
 ## Yol haritasi
-- Parser / on yuz (IR'i elle kurmak yerine kaynak dilden uretmek)
+- Kontrol akisi: `if/else`, `while`, `break/continue`, karsilastirma ve
+  mantiksal operatorler, bolme/mod, dal bazli aralik birlesimi, guard tabanli
+  indeks kaniti. Sonraki dilim.
+- Parametre bazli politika attribute'lari (`#[comet::wrap(param)]` vb.).
+- Struct'larin ileri referanslari ve ic ice struct alanlari.
+- `#[comet::...]` attribute'larini rustc icin kabul eden proc-macro crate'i;
+  dogrudan rustc / `comet_rt` yollarinin somutlastirilmasi.
 - i64/u64 stratejisi (f64 + 53 bit kaniti, BigInt veya hi/lo)
 - u32'yi sicak yolda int32 bit deseni olarak tutma
 - Struct ve typed array: ilk dilim tamam (`u8[]`, sabit duzenli `Struct`).

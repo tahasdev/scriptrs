@@ -264,6 +264,11 @@ fn emit_expr(e: &Expr, env: &Env, ctx: &Ctx) -> Result<Typed, CompileError> {
                 range: None,
             })
         }
+        Expr::Bool(v) => Ok(Typed {
+            code: if *v { "true" } else { "false" }.to_string(),
+            ty: Ty::Bool,
+            range: None,
+        }),
         Expr::Var(name) => {
             let info = env
                 .get(name)
@@ -775,16 +780,39 @@ fn emit_block(
                 if env.contains_key(var) {
                     return Err(CompileError::Redeclared(var.clone()));
                 }
-                let s = emit_expr(start, env, ctx)?;
-                let e = emit_expr(end, env, ctx)?;
-                if s.ty != e.ty {
-                    return Err(CompileError::Mismatch {
-                        left: s.ty,
-                        right: e.ty,
-                    });
-                }
+                let mut s = emit_expr(start, env, ctx)?;
+                let mut e = emit_expr(end, env, ctx)?;
                 if !s.ty.is_int() {
                     return Err(CompileError::BadLoopType(s.ty));
+                }
+                if !e.ty.is_int() {
+                    return Err(CompileError::BadLoopType(e.ty));
+                }
+                // Rust'ta `0..a.len()` yaygın; başlangıç literalı i32, uzunluk u32.
+                // Başlangıç aralığı diğer tarafın tipine sığıyorsa tipi ona çevir.
+                if s.ty != e.ty {
+                    let s_ty = s.ty;
+                    let e_ty = e.ty;
+                    let s_fits = s
+                        .range
+                        .map(|r| r.within(Range::of_ty(e_ty).unwrap()))
+                        .unwrap_or(false);
+                    if s_fits {
+                        s.ty = e_ty;
+                    } else {
+                        let e_fits = e
+                            .range
+                            .map(|r| r.within(Range::of_ty(s_ty).unwrap()))
+                            .unwrap_or(false);
+                        if e_fits {
+                            e.ty = s_ty;
+                        } else {
+                            return Err(CompileError::Mismatch {
+                                left: s_ty,
+                                right: e_ty,
+                            });
+                        }
+                    }
                 }
                 let (sr, er) = (s.range.unwrap(), e.range.unwrap());
                 // var in [start.lo, end.hi - 1]; end bir kez hesaplandığı için kanıt sağlam.
@@ -1471,5 +1499,37 @@ mod tests {
         })
         .unwrap();
         assert!(js.contains("a[i] = { x: 1, y: 2 };"), "{js}");
+    }
+
+    #[test]
+    fn for_start_type_is_widened_to_end_type() {
+        let f = Func::new_export(
+            "sum",
+            vec![Param::new("a", Ty::U8Arr, Policy::Strict)],
+            Ty::I32,
+            vec![
+                Stmt::Var("s".into(), Expr::int(0, Ty::I32)),
+                Stmt::For {
+                    var: "i".into(),
+                    start: Expr::int(0, Ty::I32),
+                    end: Expr::len(Expr::var("a")),
+                    body: vec![Stmt::Assign(
+                        "s".into(),
+                        Expr::bin(
+                            BinOp::Add,
+                            Expr::var("s"),
+                            Expr::cast(Expr::index(Expr::var("a"), Expr::var("i")), Ty::I32),
+                        ),
+                    )],
+                },
+                Stmt::Return(Expr::var("s")),
+            ],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(
+            js.contains("for (let i = 0, i$e = a.length; i < i$e; i++)"),
+            "{js}"
+        );
+        assert!(js.contains("s = ((s + a[i]) | 0);"), "{js}");
     }
 }

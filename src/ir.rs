@@ -20,6 +20,7 @@ pub enum BinOp {
 pub enum Expr {
     Int(i128, Ty),
     Float(f64, Ty),
+    Bool(bool),
     Var(String),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     /// Modül içi (dışa aktarılmamış) fonksiyon çağrısı. Guard çalışmaz,
@@ -27,7 +28,7 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     /// `new Uint8Array(len)`. `len` negatif olamaz; aralık kanıtı gerekir.
     NewArr(Ty, Box<Expr>),
-    /// Dizinin uzunluğu. Sonuç i32 ve `[0, i32::MAX]` aralığındadır.
+    /// Dizinin uzunluğu. Sonuç `u32` ve `[0, u32::MAX]` aralığındadır.
     Len(Box<Expr>),
     /// Dizi elemanı okuma. İndeksin sınır içinde olduğu kanıtlanmalıdır.
     Index(Box<Expr>, Box<Expr>),
@@ -46,6 +47,9 @@ impl Expr {
     }
     pub fn int(v: i128, ty: Ty) -> Expr {
         Expr::Int(v, ty)
+    }
+    pub fn bool(v: bool) -> Expr {
+        Expr::Bool(v)
     }
     pub fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         Expr::Bin(op, Box::new(a), Box::new(b))

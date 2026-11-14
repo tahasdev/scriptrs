@@ -6,6 +6,7 @@ benchmark betikleri `docs/tests` altindadir.
 
 ## Icerik
 
+- `examples/demo.rs`: kisitli Rust sozdizimi on yuz ornegi.
 - `tests/semantics.mjs`: uretilen fonksiyonlarin semantik testleri.
 - `tests/bench.mjs`: skaler uretilen vs elle yazilmis JS olcumu.
 - `tests/bench-array.mjs`: dizi/nesne temsilleri ve ilk dilim olcumu.
@@ -15,16 +16,24 @@ benchmark betikleri `docs/tests` altindadir.
   ucurumu ve ilk dilim karsilastirmasi.
 - `decisions/0001-typed-array-struct-slice.md`: u8 typed array + struct ilk
   diliminin kapsami, kanit kurallari ve sinirlari.
+- `decisions/0002-restricted-rust-frontend.md`: kisitli Rust sozdizimi on
+  yuzunun kapsami, indirme kurallari ve sinirlari.
 
 ## Calistirma
 
 ```
 cargo test
 cargo run -- dev/out/generated.mjs
+cargo run -- docs/examples/demo.rs dev/out/generated.mjs
+cargo run -- --ir-demo dev/out/ir-demo.mjs
 node docs/tests/semantics.mjs
 node docs/tests/bench-array.mjs
 node docs/tests/bench.mjs
 ```
+
+Varsayilan `cargo run`, `docs/examples/demo.rs` kaynagini on yuzden gecirir.
+`--ir-demo` ayni fonksiyonlari elle kurulmus IR ile uretir; iki ciktinin
+ayni olmasi beklenir.
 
 `bench-array.mjs` ortam degiskenleri:
 
