@@ -7,13 +7,21 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    Div,
+    Rem,
     And,
     Or,
     Xor,
     Shl,
     Shr,
     Lt,
+    Le,
+    Gt,
+    Ge,
     Eq,
+    Ne,
+    LogicalAnd,
+    LogicalOr,
 }
 
 #[derive(Debug, Clone)]
@@ -23,6 +31,8 @@ pub enum Expr {
     Bool(bool),
     Var(String),
     Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// Mantıksal değil. Operand `bool` olmalıdır.
+    Not(Box<Expr>),
     /// Modül içi (dışa aktarılmamış) fonksiyon çağrısı. Guard çalışmaz,
     /// Refine edilmiş parametreler için argüman aralığı derleme zamanında kanıtlanmalıdır.
     Call(String, Vec<Expr>),
@@ -53,6 +63,9 @@ impl Expr {
     }
     pub fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         Expr::Bin(op, Box::new(a), Box::new(b))
+    }
+    pub fn logical_not(e: Expr) -> Expr {
+        Expr::Not(Box::new(e))
     }
     pub fn call(name: &str, args: Vec<Expr>) -> Expr {
         Expr::Call(name.to_string(), args)
@@ -127,12 +140,35 @@ pub enum Stmt {
         end: Expr,
         body: Vec<Stmt>,
     },
+    /// Koşullu blok. `else` boşsa yalnızca `then` üretilir.
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        else_: Vec<Stmt>,
+    },
+    /// Koşul her turda yeniden hesaplanır.
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    /// Yalnızca bir döngü gövdesinde geçerlidir.
+    Break,
+    /// Yalnızca bir döngü gövdesinde geçerlidir.
+    Continue,
     Return(Expr),
 }
 
 impl Stmt {
     pub fn index_set(arr: Expr, idx: Expr, value: Expr) -> Stmt {
         Stmt::IndexSet(Box::new(arr), idx, value)
+    }
+
+    pub fn if_(cond: Expr, then: Vec<Stmt>, else_: Vec<Stmt>) -> Stmt {
+        Stmt::If { cond, then, else_ }
+    }
+
+    pub fn while_(cond: Expr, body: Vec<Stmt>) -> Stmt {
+        Stmt::While { cond, body }
     }
 }
 

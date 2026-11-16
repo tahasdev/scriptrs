@@ -4,6 +4,10 @@
 - Tarih: 2026-11-14
 - Ilgili: `docs/examples/demo.rs`, `src/frontend.rs`
 
+> Not: Bu belge ilk on yuz dilimini kaydeder. Kontrol akisi, karsilastirma ve
+> mantiksal operatorler, bolme/mod ve guard tabanli indeks kaniti 0003 ile
+> eklendi. Asagidaki "desteklenmeyenler" listesi bu tarihsel dilim icindir.
+
 ## Baglam
 
 Ilk dilimde IR elle kuruluyordu. Sonraki adim, kaynak dilden IR'ye giden

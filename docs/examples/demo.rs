@@ -58,3 +58,34 @@ pub fn sumPoints(a: &[Point]) -> i32 {
 pub fn makePoint(x: i32, y: i32) -> Point {
     Point { x: x, y: y }
 }
+
+pub fn readU8(a: &[u8], i: u32) -> u8 {
+    if i < a.len() && i >= 0 {
+        return a[i];
+    }
+    return 0;
+}
+
+pub fn skipFive(n: u32) -> u32 {
+    let mut i = 0u32;
+    let mut s = 0u32;
+    while i < n {
+        i += 1;
+        if i == 5 {
+            continue;
+        }
+        if i > 10 {
+            break;
+        }
+        s += i;
+    }
+    return s;
+}
+
+pub fn divRem(a: i32, b: i32) -> i32 {
+    a / b + a % b
+}
+
+pub fn between(x: u32, lo: u32, hi: u32) -> bool {
+    !(x < lo || x > hi)
+}

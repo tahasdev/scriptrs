@@ -42,12 +42,15 @@ Desteklenenler:
 - `struct` (isimli alanlar, skaler/struct alanlari)
 - `fn` / `pub fn`, skaler ve `&[u8]` / `&[Struct]` parametreleri
 - `let`, `let mut`, basit isim pattern'i, tip anotasyonu
-- atama ve bilesik atama (`+=`, `-=`, `*=`, bitwise ve shift varyantlari)
+- atama ve bilesik atama (`+=`, `-=`, `*=`, `/=`, `%=`, bitwise ve shift
+  varyantlari)
 - `return`, blok sonu ifadesi
+- `if/else`, `while`, `break`, `continue` (etiketsiz; statement olarak)
 - `for i in start..end`
 - indeks, alan erisimi, `.len()`, fonksiyon cagrisi
 - struct literal, `as` cast
-- `+ - *`, bitwise `& | ^`, `<< >>`, `<`, `==`
+- `+ - * / %`, bitwise `& | ^`, `<< >>`
+- `< <= > >= == !=`, mantiksal `&& || !`
 
 Sinir politikasi fonksiyon attribute'lari ile verilir:
 
@@ -69,14 +72,25 @@ pub fn sumPoints(a: &[Point]) -> i32 { /* ... */ }
 - `#[comet::refine(lo, hi)]`: yalnizca tek parametreli fonksiyonda, tam sayi
   parametresini `Refine(lo, hi)` yapar.
 
-Bu dilimde `if`, `while`, `loop`, `break`, `continue`, `match`, `/`, `%`,
-`&&`, `||`, `>`, `>=`, `!=`, `usize`, `isize`, `i64`, `String`, `Vec`,
-referanslar ve borrow checking yoktur. Negatif islem yalnizca sayi literalinde
-desteklenir; `!x` yoktur. Parametre bazli comet attribute'lari reddedilir;
-politika fonksiyon seviyesindedir. Dizi indeksi yalnizca
-`for i in 0..a.len()` kalibiyla kanitlanir; aksi halde derleme reddedilir.
+Bu dilimde `loop`, `match`, `if let`, etiketli `break`/`continue`,
+`break value`, `usize`, `isize`, `i64/u64`, `String`, `Vec`, dilim disi
+referanslar ve borrow checking yoktur. Negatif islem yalnizca sayi
+literalinde desteklenir; `!x` mantiksal degil olarak vardir. Parametre bazli
+comet attribute'lari reddedilir; politika fonksiyon seviyesindedir.
 
-Ayrintilar: `docs/decisions/0002-restricted-rust-frontend.md`.
+Dizi indeksi iki yoldan kanitlanir:
+
+- `for i in 0..a.len()` dongu sayaci
+- `if i < a.len()` (isaretli tiplerde ayrica `i >= 0`) guard'i
+
+Kanit yalnizca indeks ve dizi basit degiskenken, `a` degismezken ve indeks
+degiskenine/diziye atama kaniti bozmuyorken gecerlidir. Aksi halde derleme
+reddedilir. Tam sayi `/` ve `%` sifira bolmede helper ile `RangeError`
+firlatir; kanitli sifir-disi bolmeler helper'siz uretilir. Tasma davranisi
+wrapping'dir ve Rust'tan bilincli olarak farklidir.
+
+Ayrintilar: `docs/decisions/0002-restricted-rust-frontend.md` ve
+`docs/decisions/0003-control-flow-slice.md`.
 
 ## Yapi
 - `src/types.rs`: tipler ve daraltma kaliplari
@@ -90,9 +104,11 @@ Ayrintilar: `docs/decisions/0002-restricted-rust-frontend.md`.
 - `docs/tests/`: semantik testler ve bench betikleri
 
 ## Yol haritasi
-- Kontrol akisi: `if/else`, `while`, `break/continue`, karsilastirma ve
+- Kontrol akisi: tamam (`if/else`, `while`, `break/continue`, karsilastirma ve
   mantiksal operatorler, bolme/mod, dal bazli aralik birlesimi, guard tabanli
-  indeks kaniti. Sonraki dilim.
+  indeks kaniti). Bkz. `docs/decisions/0003-control-flow-slice.md`.
+- Guard kanitini genisletme: `a.len() - 1`, cast'li indeks ve iki parcali
+  sifir-disi araliklar.
 - Parametre bazli politika attribute'lari (`#[comet::wrap(param)]` vb.).
 - Struct'larin ileri referanslari ve ic ice struct alanlari.
 - `#[comet::...]` attribute'larini rustc icin kabul eden proc-macro crate'i;

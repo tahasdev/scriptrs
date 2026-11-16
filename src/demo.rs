@@ -149,9 +149,98 @@ pub fn demo_module() -> Module {
         ))],
     );
 
+    // 9) Guard tabanli indeks kaniti: i < a.len() && i >= 0.
+    let read_u8 = Func::new_export(
+        "readU8",
+        vec![
+            Param::new("a", Ty::U8Arr, Policy::Strict),
+            Param::new("i", Ty::U32, Policy::Strict),
+        ],
+        Ty::U8,
+        vec![
+            Stmt::If {
+                cond: Expr::bin(
+                    BinOp::LogicalAnd,
+                    Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                    Expr::bin(BinOp::Ge, Expr::var("i"), Expr::int(0, Ty::U32)),
+                ),
+                then: vec![Stmt::Return(Expr::index(Expr::var("a"), Expr::var("i")))],
+                else_: vec![],
+            },
+            Stmt::Return(Expr::int(0, Ty::U8)),
+        ],
+    );
+
+    // 10) while + break/continue.
+    let skip_five = Func::new_export(
+        "skipFive",
+        vec![Param::new("n", Ty::U32, Policy::Strict)],
+        Ty::U32,
+        vec![
+            Stmt::Var("i".into(), Expr::int(0, Ty::U32)),
+            Stmt::Var("s".into(), Expr::int(0, Ty::U32)),
+            Stmt::While {
+                cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::var("n")),
+                body: vec![
+                    Stmt::Assign(
+                        "i".into(),
+                        Expr::bin(BinOp::Add, Expr::var("i"), Expr::int(1, Ty::U32)),
+                    ),
+                    Stmt::If {
+                        cond: Expr::bin(BinOp::Eq, Expr::var("i"), Expr::int(5, Ty::U32)),
+                        then: vec![Stmt::Continue],
+                        else_: vec![],
+                    },
+                    Stmt::If {
+                        cond: Expr::bin(BinOp::Gt, Expr::var("i"), Expr::int(10, Ty::U32)),
+                        then: vec![Stmt::Break],
+                        else_: vec![],
+                    },
+                    Stmt::Assign(
+                        "s".into(),
+                        Expr::bin(BinOp::Add, Expr::var("s"), Expr::var("i")),
+                    ),
+                ],
+            },
+            Stmt::Return(Expr::var("s")),
+        ],
+    );
+
+    // 11) Bolme/mod: sifir disi kanitlanamadigi icin helper'lar.
+    let div_rem = Func::new_export(
+        "divRem",
+        vec![
+            Param::new("a", Ty::I32, Policy::Strict),
+            Param::new("b", Ty::I32, Policy::Strict),
+        ],
+        Ty::I32,
+        vec![Stmt::Return(Expr::bin(
+            BinOp::Add,
+            Expr::bin(BinOp::Div, Expr::var("a"), Expr::var("b")),
+            Expr::bin(BinOp::Rem, Expr::var("a"), Expr::var("b")),
+        ))],
+    );
+
+    // 12) Mantiksal operatorler ve degil.
+    let between = Func::new_export(
+        "between",
+        vec![
+            Param::new("x", Ty::U32, Policy::Strict),
+            Param::new("lo", Ty::U32, Policy::Strict),
+            Param::new("hi", Ty::U32, Policy::Strict),
+        ],
+        Ty::Bool,
+        vec![Stmt::Return(Expr::logical_not(Expr::bin(
+            BinOp::LogicalOr,
+            Expr::bin(BinOp::Lt, Expr::var("x"), Expr::var("lo")),
+            Expr::bin(BinOp::Gt, Expr::var("x"), Expr::var("hi")),
+        )))],
+    );
+
     Module {
         funcs: vec![
-            add_u8, dbl, mul, step, loop_sum, sum_u8, sum_points, make_point,
+            add_u8, dbl, mul, step, loop_sum, sum_u8, sum_points, make_point, read_u8, skip_five,
+            div_rem, between,
         ],
         structs: vec![StructDef::new("Point", &[("x", Ty::I32), ("y", Ty::I32)])],
     }

@@ -7,6 +7,7 @@
 //! İç fonksiyonlar guard taşımaz; çağıran taraf `Refine` aralıklarını derleme
 //! zamanında kanıtlamak zorundadır.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -80,6 +81,10 @@ pub enum CompileError {
         from: Ty,
         to: Ty,
     },
+    ConditionNotBool(Ty),
+    BreakOutsideLoop,
+    ContinueOutsideLoop,
+    DivisionByZero,
 }
 
 impl fmt::Display for CompileError {
@@ -136,7 +141,7 @@ impl fmt::Display for CompileError {
             CompileError::IndexNotProven { array, index } => write!(
                 f,
                 "{array}[{index}]: indeksin dizi siniri icinde oldugu kanitlanamadi \
-                 (dongu `{index} < {array}.length` ile kurulmali)"
+                 (`for {index} in 0..{array}.len()` veya `if {index} < {array}.len()` guard'i gerekli)"
             ),
             CompileError::NotAStruct(ty) => {
                 write!(f, "{} bir struct tipi degil", ty.name())
@@ -171,6 +176,16 @@ impl fmt::Display for CompileError {
                 from.name(),
                 to.name()
             ),
+            CompileError::ConditionNotBool(ty) => {
+                write!(f, "kosul bool olmali, bulunan {}", ty.name())
+            }
+            CompileError::BreakOutsideLoop => write!(f, "break yalnizca dongu icinde kullanilabilir"),
+            CompileError::ContinueOutsideLoop => {
+                write!(f, "continue yalnizca dongu icinde kullanilabilir")
+            }
+            CompileError::DivisionByZero => {
+                write!(f, "bolen sifir; bolme/mod tanimsiz")
+            }
         }
     }
 }
@@ -189,8 +204,9 @@ struct VarInfo {
     ty: Ty,
     range: Option<Range>,
     mutable: bool,
-    /// `Some(a)` ise bu değişken `a.length` ile sınırlı bir döngü sayacıdır:
-    /// `0 <= var < a.length`. İndeks kanıtı bu bilgiyi kullanır.
+    /// `Some(a)` ise bu değişkenin `var < a.length` olduğu kanıtlanmıştır:
+    /// döngü sınırı veya `if var < a.length` guard'ı. `var >= 0` ayrıca
+    /// `range.lo` üzerinden kontrol edilir.
     bound_by: Option<String>,
 }
 
@@ -208,7 +224,17 @@ struct Ctx<'a> {
     sigs: &'a Sigs,
     structs: &'a [StructDef],
     ret: Ty,
+    helpers: &'a Helpers,
 }
+
+#[derive(Default)]
+struct Helpers {
+    div: Cell<bool>,
+    rem: Cell<bool>,
+}
+
+const DIV_HELPER: &str = "function $comet_div(a, b) {\n  if (b === 0) throw new RangeError(\"bolme sifir\");\n  return (a / b) | 0;\n}\n";
+const REM_HELPER: &str = "function $comet_rem(a, b) {\n  if (b === 0) throw new RangeError(\"mod sifir\");\n  return (a % b) | 0;\n}\n";
 
 fn describe(e: &Expr) -> String {
     match e {
@@ -221,11 +247,17 @@ fn describe(e: &Expr) -> String {
 /// Kanıt yalnızca `for (let i = 0; i < a.length; i++)` kalıbından gelir.
 fn index_is_proven(arr: &Expr, idx: &Expr, env: &Env) -> bool {
     match (arr, idx) {
-        (Expr::Var(a), Expr::Var(i)) => env
-            .get(i)
-            .and_then(|v| v.bound_by.as_deref())
-            .map(|bound| bound == a.as_str())
-            .unwrap_or(false),
+        (Expr::Var(a), Expr::Var(i)) => {
+            let Some(info) = env.get(i) else {
+                return false;
+            };
+            let Some(bound) = info.bound_by.as_deref() else {
+                return false;
+            };
+            bound == a.as_str()
+                && info.range.map(|r| r.lo >= 0).unwrap_or(false)
+                && env.get(a).map(|v| !v.mutable).unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -288,7 +320,18 @@ fn emit_expr(e: &Expr, env: &Env, ctx: &Ctx) -> Result<Typed, CompileError> {
                     right: r.ty,
                 });
             }
-            emit_bin(*op, l, r)
+            emit_bin(*op, l, r, ctx.helpers)
+        }
+        Expr::Not(inner) => {
+            let t = emit_expr(inner, env, ctx)?;
+            if t.ty != Ty::Bool {
+                return Err(CompileError::ConditionNotBool(t.ty));
+            }
+            Ok(Typed {
+                code: format!("(!{})", t.code),
+                ty: Ty::Bool,
+                range: None,
+            })
         }
         Expr::Call(name, args) => {
             let sig = ctx
@@ -477,7 +520,7 @@ fn emit_expr(e: &Expr, env: &Env, ctx: &Ctx) -> Result<Typed, CompileError> {
     }
 }
 
-fn emit_bin(op: BinOp, l: Typed, r: Typed) -> Result<Typed, CompileError> {
+fn emit_bin(op: BinOp, l: Typed, r: Typed, helpers: &Helpers) -> Result<Typed, CompileError> {
     let ty = l.ty;
     match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul => {
@@ -535,6 +578,58 @@ fn emit_bin(op: BinOp, l: Typed, r: Typed) -> Result<Typed, CompileError> {
                 range: Some(ty_range),
             })
         }
+        BinOp::Div | BinOp::Rem => {
+            let sym = if op == BinOp::Div { "/" } else { "%" };
+            if ty.is_float() {
+                let plain = format!("({} {} {})", l.code, sym, r.code);
+                let code = if ty == Ty::F32 {
+                    format!("Math.fround{plain}")
+                } else {
+                    plain
+                };
+                return Ok(Typed {
+                    code,
+                    ty,
+                    range: None,
+                });
+            }
+            if !ty.is_int() {
+                return Err(CompileError::BadOperandType { op, ty });
+            }
+
+            let (lr, rr) = (l.range.unwrap(), r.range.unwrap());
+            if rr == Range::point(0) {
+                return Err(CompileError::DivisionByZero);
+            }
+            let ty_range = Range::of_ty(ty).unwrap();
+            let nonzero = rr.lo > 0 || rr.hi < 0;
+
+            if nonzero {
+                let raw_range = if op == BinOp::Div {
+                    divide_range(lr, rr)
+                } else {
+                    remainder_range(lr, rr)
+                };
+                let range = raw_range.filter(|r| r.within(ty_range)).unwrap_or(ty_range);
+                let plain = format!("({} {} {})", l.code, sym, r.code);
+                return Ok(Typed {
+                    code: ty.narrow(&plain),
+                    ty,
+                    range: Some(range),
+                });
+            }
+
+            let (flag, helper) = match op {
+                BinOp::Div => (&helpers.div, "$comet_div"),
+                _ => (&helpers.rem, "$comet_rem"),
+            };
+            flag.set(true);
+            Ok(Typed {
+                code: ty.narrow(&format!("{}({}, {})", helper, l.code, r.code)),
+                ty,
+                range: Some(ty_range),
+            })
+        }
         BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr => {
             if !ty.is_int() {
                 return Err(CompileError::BadOperandType { op, ty });
@@ -570,11 +665,38 @@ fn emit_bin(op: BinOp, l: Typed, r: Typed) -> Result<Typed, CompileError> {
                 range: Range::of_ty(ty),
             })
         }
-        BinOp::Lt | BinOp::Eq => {
-            if op == BinOp::Lt && !(ty.is_int() || ty.is_float()) {
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if !(ty.is_int() || ty.is_float()) {
                 return Err(CompileError::BadOperandType { op, ty });
             }
-            let sym = if op == BinOp::Lt { "<" } else { "===" };
+            let sym = match op {
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                _ => ">=",
+            };
+            Ok(Typed {
+                code: format!("({} {} {})", l.code, sym, r.code),
+                ty: Ty::Bool,
+                range: None,
+            })
+        }
+        BinOp::Eq | BinOp::Ne => {
+            if !(ty.is_int() || ty.is_float() || ty == Ty::Bool) {
+                return Err(CompileError::BadOperandType { op, ty });
+            }
+            let sym = if op == BinOp::Eq { "===" } else { "!==" };
+            Ok(Typed {
+                code: format!("({} {} {})", l.code, sym, r.code),
+                ty: Ty::Bool,
+                range: None,
+            })
+        }
+        BinOp::LogicalAnd | BinOp::LogicalOr => {
+            if ty != Ty::Bool {
+                return Err(CompileError::BadOperandType { op, ty });
+            }
+            let sym = if op == BinOp::LogicalAnd { "&&" } else { "||" };
             Ok(Typed {
                 code: format!("({} {} {})", l.code, sym, r.code),
                 ty: Ty::Bool,
@@ -582,6 +704,37 @@ fn emit_bin(op: BinOp, l: Typed, r: Typed) -> Result<Typed, CompileError> {
             })
         }
     }
+}
+
+/// Sıfırı dışlayan bir bölen aralığı için kesirli bölmenin tam sayı sonucu.
+/// `None`: aralık güvenilir biçimde daraltılamadı.
+fn divide_range(a: Range, b: Range) -> Option<Range> {
+    if b.lo <= 0 && b.hi >= 0 {
+        return None;
+    }
+    let q = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi];
+    Some(Range {
+        lo: *q.iter().min().unwrap(),
+        hi: *q.iter().max().unwrap(),
+    })
+}
+
+/// Sıfırı dışlayan bir bölen aralığı için kalanın muhafazakâr aralığı.
+fn remainder_range(a: Range, b: Range) -> Option<Range> {
+    if b.lo <= 0 && b.hi >= 0 {
+        return None;
+    }
+    let max_abs_b = b.lo.abs().max(b.hi.abs());
+    let max_abs_a = a.lo.abs().max(a.hi.abs());
+    let bound = (max_abs_b - 1).min(max_abs_a);
+    let (lo, hi) = if a.lo >= 0 {
+        (0, bound)
+    } else if a.hi <= 0 {
+        (-bound, 0)
+    } else {
+        (-bound, bound)
+    };
+    Some(Range { lo, hi })
 }
 
 fn validated_refine(p: &Param, lo: i128, hi: i128) -> Result<Range, CompileError> {
@@ -687,18 +840,319 @@ fn param_prelude(p: &Param) -> Result<(Vec<String>, Option<Range>), CompileError
     }
 }
 
-/// Bir bloğu üretir. Blok içinde tanımlanan isimler blok sonunda env'den kaldırılır.
-/// Dönüş değeri: blok kesin olarak `return` ile mi bitiyor.
+/// Bir bloğun kontrol akışı sonucu.
+#[derive(Clone, Copy)]
+struct Flow {
+    /// Blok sonundan sonraki statement'a düşülebilir mi?
+    falls_through: bool,
+    /// Blok kesin olarak fonksiyondan `return` ile mi ayrılıyor?
+    returns: bool,
+}
+
+impl Flow {
+    const NORMAL: Flow = Flow {
+        falls_through: true,
+        returns: false,
+    };
+    const RETURN: Flow = Flow {
+        falls_through: false,
+        returns: true,
+    };
+    const BREAK: Flow = Flow {
+        falls_through: false,
+        returns: false,
+    };
+    const CONTINUE: Flow = Flow {
+        falls_through: false,
+        returns: false,
+    };
+}
+
+fn tighten_lo(info: &mut VarInfo, lo: i128) {
+    if let Some(range) = info.range {
+        if lo <= range.hi {
+            info.range = Some(Range {
+                lo: range.lo.max(lo),
+                hi: range.hi,
+            });
+        }
+    }
+}
+
+fn tighten_hi(info: &mut VarInfo, hi: i128) {
+    if let Some(range) = info.range {
+        if hi >= range.lo {
+            info.range = Some(Range {
+                lo: range.lo,
+                hi: range.hi.min(hi),
+            });
+        }
+    }
+}
+
+fn intersect_range(info: &mut VarInfo, other: Range) {
+    if let Some(range) = info.range {
+        let lo = range.lo.max(other.lo);
+        let hi = range.hi.min(other.hi);
+        if lo <= hi {
+            info.range = Some(Range { lo, hi });
+        }
+    }
+}
+
+fn set_point(info: &mut VarInfo, value: i128) {
+    if let Some(range) = info.range {
+        if range.lo <= value && value <= range.hi {
+            info.range = Some(Range::point(value));
+        }
+    }
+}
+
+/// Tek aralikla temsil edilebiliyorsa sifiri araliktan cikar.
+/// Iki tarafa da yayilan aralikta (orn. tam i32) temsil edilemez; dokunulmaz.
+fn exclude_zero(info: &mut VarInfo) {
+    if let Some(range) = info.range {
+        if range.lo >= 0 && range.hi > 0 {
+            info.range = Some(Range {
+                lo: range.lo.max(1),
+                hi: range.hi,
+            });
+        } else if range.hi <= 0 && range.lo < 0 {
+            info.range = Some(Range {
+                lo: range.lo,
+                hi: range.hi.min(-1),
+            });
+        }
+    }
+}
+
+fn known_range(e: &Expr, env: &Env) -> Option<Range> {
+    match e {
+        Expr::Int(v, _) => Some(Range::point(*v)),
+        Expr::Var(name) => env.get(name).and_then(|v| v.range),
+        Expr::Len(_) => Some(Range {
+            lo: 0,
+            hi: u32::MAX as i128,
+        }),
+        Expr::Cast(inner, _) => known_range(inner, env),
+        _ => None,
+    }
+}
+
+fn len_array(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Len(inner) => match &**inner {
+            Expr::Var(name) => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn flip_comparison(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
+}
+
+fn apply_comparison(op: BinOp, lhs: &Expr, rhs: &Expr, truth: bool, env: &mut Env) {
+    let (name, other, op) = match (lhs, rhs) {
+        (Expr::Var(name), other) => (name.as_str(), other, op),
+        (other, Expr::Var(name)) => (name.as_str(), other, flip_comparison(op)),
+        _ => return,
+    };
+    let Some(other_range) = known_range(other, env) else {
+        return;
+    };
+    let len_bound = len_array(other).map(str::to_string);
+    let len_bound_allowed = len_bound
+        .as_deref()
+        .map(|arr| env.get(arr).map(|v| !v.mutable).unwrap_or(false))
+        .unwrap_or(false);
+    let Some(info) = env.get_mut(name) else {
+        return;
+    };
+    if !info.ty.is_int() {
+        return;
+    }
+
+    match op {
+        BinOp::Lt => {
+            if truth {
+                tighten_hi(info, other_range.hi - 1);
+                if len_bound_allowed {
+                    info.bound_by = len_bound.clone();
+                }
+            } else {
+                tighten_lo(info, other_range.lo);
+                if len_bound.is_some() {
+                    info.bound_by = None;
+                }
+            }
+        }
+        BinOp::Le => {
+            if truth {
+                tighten_hi(info, other_range.hi);
+            } else {
+                tighten_lo(info, other_range.lo + 1);
+                if len_bound.is_some() {
+                    info.bound_by = None;
+                }
+            }
+        }
+        BinOp::Gt => {
+            if truth {
+                tighten_lo(info, other_range.lo + 1);
+                if len_bound.is_some() {
+                    info.bound_by = None;
+                }
+            } else {
+                tighten_hi(info, other_range.hi);
+            }
+        }
+        BinOp::Ge => {
+            if truth {
+                tighten_lo(info, other_range.lo);
+                if len_bound.is_some() {
+                    info.bound_by = None;
+                }
+            } else {
+                tighten_hi(info, other_range.hi - 1);
+                if len_bound_allowed {
+                    info.bound_by = len_bound.clone();
+                }
+            }
+        }
+        BinOp::Eq => {
+            if truth {
+                intersect_range(info, other_range);
+                if len_bound.is_some() {
+                    info.bound_by = None;
+                }
+            } else if other_range == Range::point(0) {
+                exclude_zero(info);
+            }
+        }
+        BinOp::Ne if truth && other_range == Range::point(0) => {
+            exclude_zero(info);
+        }
+        BinOp::Ne if !truth && other_range.lo == other_range.hi => {
+            set_point(info, other_range.lo);
+            if len_bound.is_some() {
+                info.bound_by = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_condition(cond: &Expr, truth: bool, env: &mut Env) {
+    match cond {
+        Expr::Not(inner) => apply_condition(inner, !truth, env),
+        Expr::Bin(op, a, b) => match op {
+            BinOp::LogicalAnd => {
+                if truth {
+                    apply_condition(a, true, env);
+                    apply_condition(b, true, env);
+                }
+            }
+            BinOp::LogicalOr => {
+                if !truth {
+                    apply_condition(a, false, env);
+                    apply_condition(b, false, env);
+                }
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
+                apply_comparison(*op, a, b, truth, env);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Koşulun doğru/yanlış olduğu dal için ortam kopyası.
+fn refine_cond(cond: &Expr, truth: bool, env: &Env) -> Env {
+    let mut refined = env.clone();
+    apply_condition(cond, truth, &mut refined);
+    refined
+}
+
+fn join_var(a: &VarInfo, b: &VarInfo) -> VarInfo {
+    let range = if a.ty.is_int() {
+        match (a.range, b.range) {
+            (Some(x), Some(y)) => Some(Range {
+                lo: x.lo.min(y.lo),
+                hi: x.hi.max(y.hi),
+            }),
+            _ => Range::of_ty(a.ty),
+        }
+    } else {
+        a.range.or(b.range)
+    };
+    VarInfo {
+        ty: a.ty,
+        range,
+        mutable: a.mutable,
+        bound_by: if a.bound_by == b.bound_by {
+            a.bound_by.clone()
+        } else {
+            None
+        },
+    }
+}
+
+fn merge_env(pre: &Env, then_env: &Env, else_env: &Env, then_flow: Flow, else_flow: Flow) -> Env {
+    if !then_flow.falls_through && !else_flow.falls_through {
+        return pre.clone();
+    }
+    if !then_flow.falls_through {
+        return else_env.clone();
+    }
+    if !else_flow.falls_through {
+        return then_env.clone();
+    }
+
+    let mut merged = pre.clone();
+    for (name, pre_info) in pre {
+        let then_info = then_env.get(name).unwrap_or(pre_info);
+        let else_info = else_env.get(name).unwrap_or(pre_info);
+        merged.insert(name.clone(), join_var(then_info, else_info));
+    }
+    merged
+}
+
+/// Döngü gövdesi bir veya daha fazla kez çalışmış olabilir; dış ortamı
+/// gövde sonrası durumla birleştir. Değişmeyen değişkenlerde kanıt korunur.
+fn join_loop_env(pre: &Env, after: &Env) -> Env {
+    let mut merged = pre.clone();
+    for (name, pre_info) in pre {
+        if let Some(after_info) = after.get(name) {
+            merged.insert(name.clone(), join_var(pre_info, after_info));
+        }
+    }
+    merged
+}
+
+fn finish_block(flow: Flow, env: &mut Env, before: &HashSet<String>) -> Flow {
+    env.retain(|k, _| before.contains(k));
+    flow
+}
+
 fn emit_block(
     stmts: &[Stmt],
     env: &mut Env,
     ctx: &Ctx,
     indent: usize,
     out: &mut String,
-) -> Result<bool, CompileError> {
+    loop_depth: usize,
+) -> Result<Flow, CompileError> {
     let pad = "  ".repeat(indent);
     let before: HashSet<String> = env.keys().cloned().collect();
-    let mut returned = false;
 
     for s in stmts {
         match s {
@@ -741,6 +1195,21 @@ fn emit_block(
                     });
                 }
                 out.push_str(&format!("{pad}{name} = {};\n", t.code));
+                env.insert(
+                    name.clone(),
+                    VarInfo {
+                        ty: info.ty,
+                        range: Range::of_ty(info.ty),
+                        mutable: true,
+                        bound_by: None,
+                    },
+                );
+                // Bu değişkene bağlı indeks kanıtları artık geçersiz.
+                for v in env.values_mut() {
+                    if v.bound_by.as_deref() == Some(name.as_str()) {
+                        v.bound_by = None;
+                    }
+                }
             }
             Stmt::IndexSet(arr, idx, val) => {
                 let a = emit_expr(arr, env, ctx)?;
@@ -833,6 +1302,7 @@ fn emit_block(
                     },
                     _ => None,
                 };
+                let pre = env.clone();
                 out.push_str(&format!(
                     "{pad}for (let {var} = {}, {var}$e = {}; {var} < {var}$e; {var}++) {{\n",
                     s.code, e.code
@@ -846,9 +1316,70 @@ fn emit_block(
                         bound_by,
                     },
                 );
-                emit_block(body, env, ctx, indent + 1, out)?;
+                emit_block(body, env, ctx, indent + 1, out, loop_depth + 1)?;
                 env.remove(var);
+                let after = env.clone();
+                *env = join_loop_env(&pre, &after);
                 out.push_str(&format!("{pad}}}\n"));
+            }
+            Stmt::If { cond, then, else_ } => {
+                let c = emit_expr(cond, env, ctx)?;
+                if c.ty != Ty::Bool {
+                    return Err(CompileError::ConditionNotBool(c.ty));
+                }
+                let pre = env.clone();
+                let mut then_env = refine_cond(cond, true, env);
+                let mut else_env = refine_cond(cond, false, env);
+
+                out.push_str(&format!("{pad}if ({}) {{\n", c.code));
+                let then_flow = emit_block(then, &mut then_env, ctx, indent + 1, out, loop_depth)?;
+                let else_flow = if else_.is_empty() {
+                    out.push_str(&format!("{pad}}}\n"));
+                    Flow::NORMAL
+                } else {
+                    out.push_str(&format!("{pad}}} else {{\n"));
+                    let flow = emit_block(else_, &mut else_env, ctx, indent + 1, out, loop_depth)?;
+                    out.push_str(&format!("{pad}}}\n"));
+                    flow
+                };
+
+                *env = merge_env(&pre, &then_env, &else_env, then_flow, else_flow);
+                let flow = Flow {
+                    falls_through: then_flow.falls_through || else_flow.falls_through,
+                    returns: !then_flow.falls_through
+                        && !else_flow.falls_through
+                        && then_flow.returns
+                        && else_flow.returns,
+                };
+                if !flow.falls_through {
+                    return Ok(finish_block(flow, env, &before));
+                }
+            }
+            Stmt::While { cond, body } => {
+                let c = emit_expr(cond, env, ctx)?;
+                if c.ty != Ty::Bool {
+                    return Err(CompileError::ConditionNotBool(c.ty));
+                }
+                let pre = env.clone();
+                let mut body_env = refine_cond(cond, true, env);
+                out.push_str(&format!("{pad}while ({}) {{\n", c.code));
+                emit_block(body, &mut body_env, ctx, indent + 1, out, loop_depth + 1)?;
+                *env = join_loop_env(&pre, &body_env);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            Stmt::Break => {
+                if loop_depth == 0 {
+                    return Err(CompileError::BreakOutsideLoop);
+                }
+                out.push_str(&format!("{pad}break;\n"));
+                return Ok(finish_block(Flow::BREAK, env, &before));
+            }
+            Stmt::Continue => {
+                if loop_depth == 0 {
+                    return Err(CompileError::ContinueOutsideLoop);
+                }
+                out.push_str(&format!("{pad}continue;\n"));
+                return Ok(finish_block(Flow::CONTINUE, env, &before));
             }
             Stmt::Return(e) => {
                 let t = emit_expr(e, env, ctx)?;
@@ -859,17 +1390,21 @@ fn emit_block(
                     });
                 }
                 out.push_str(&format!("{pad}return {};\n", t.code));
-                returned = true;
-                break;
+                return Ok(finish_block(Flow::RETURN, env, &before));
             }
         }
     }
 
     env.retain(|k, _| before.contains(k));
-    Ok(returned)
+    Ok(Flow::NORMAL)
 }
 
-fn emit_func(f: &Func, sigs: &Sigs, structs: &[StructDef]) -> Result<String, CompileError> {
+fn emit_func(
+    f: &Func,
+    sigs: &Sigs,
+    structs: &[StructDef],
+    helpers: &Helpers,
+) -> Result<String, CompileError> {
     let mut env: Env = HashMap::new();
     let mut out = String::new();
 
@@ -909,9 +1444,10 @@ fn emit_func(f: &Func, sigs: &Sigs, structs: &[StructDef]) -> Result<String, Com
         sigs,
         structs,
         ret: f.ret,
+        helpers,
     };
-    let returned = emit_block(&f.body, &mut env, &ctx, 1, &mut out)?;
-    if !returned {
+    let flow = emit_block(&f.body, &mut env, &ctx, 1, &mut out, 0)?;
+    if !flow.returns {
         return Err(CompileError::MissingReturn(f.name.clone()));
     }
 
@@ -934,12 +1470,24 @@ pub fn emit_module(m: &Module) -> Result<String, CompileError> {
             },
         );
     }
+    let helpers = Helpers::default();
     let mut out = String::new();
     for f in &m.funcs {
-        out.push_str(&emit_func(f, &sigs, &m.structs)?);
+        out.push_str(&emit_func(f, &sigs, &m.structs, &helpers)?);
         out.push('\n');
     }
-    Ok(out)
+
+    let mut prelude = String::new();
+    if helpers.div.get() {
+        prelude.push_str(DIV_HELPER);
+    }
+    if helpers.rem.get() {
+        prelude.push_str(REM_HELPER);
+    }
+    if !prelude.is_empty() {
+        prelude.push('\n');
+    }
+    Ok(format!("{prelude}{out}"))
 }
 
 pub fn emit_function(f: &Func) -> Result<String, CompileError> {
@@ -1531,5 +2079,438 @@ mod tests {
             "{js}"
         );
         assert!(js.contains("s = ((s + a[i]) | 0);"), "{js}");
+    }
+
+    #[test]
+    fn if_guard_proves_index_and_both_branches_return() {
+        let f = Func::new_export(
+            "read",
+            vec![
+                Param::new("a", Ty::U8Arr, Policy::Strict),
+                Param::new("i", Ty::U32, Policy::Wrap),
+            ],
+            Ty::U8,
+            vec![Stmt::If {
+                cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                then: vec![Stmt::Return(Expr::index(Expr::var("a"), Expr::var("i")))],
+                else_: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+            }],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("if ((i < a.length))"), "{js}");
+        assert!(js.contains("return a[i];"), "{js}");
+    }
+
+    #[test]
+    fn if_guard_with_lower_bound_proves_index() {
+        let f = Func::new_export(
+            "read",
+            vec![
+                Param::new("a", Ty::U8Arr, Policy::Strict),
+                Param::new("i", Ty::U32, Policy::Wrap),
+            ],
+            Ty::U8,
+            vec![Stmt::If {
+                cond: Expr::bin(
+                    BinOp::LogicalAnd,
+                    Expr::bin(BinOp::Ge, Expr::var("i"), Expr::int(0, Ty::U32)),
+                    Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                ),
+                then: vec![Stmt::Return(Expr::index(Expr::var("a"), Expr::var("i")))],
+                else_: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+            }],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("return a[i];"), "{js}");
+    }
+
+    #[test]
+    fn else_branch_of_ge_guard_proves_index() {
+        let f = Func::new_export(
+            "read",
+            vec![
+                Param::new("a", Ty::U8Arr, Policy::Strict),
+                Param::new("i", Ty::U32, Policy::Wrap),
+            ],
+            Ty::U8,
+            vec![Stmt::If {
+                cond: Expr::bin(BinOp::Ge, Expr::var("i"), Expr::len(Expr::var("a"))),
+                then: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+                else_: vec![Stmt::Return(Expr::index(Expr::var("a"), Expr::var("i")))],
+            }],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("return a[i];"), "{js}");
+    }
+
+    #[test]
+    fn negated_guard_proves_index_in_else() {
+        let f = Func::new_export(
+            "read",
+            vec![
+                Param::new("a", Ty::U8Arr, Policy::Strict),
+                Param::new("i", Ty::U32, Policy::Wrap),
+            ],
+            Ty::U8,
+            vec![Stmt::If {
+                cond: Expr::logical_not(Expr::bin(
+                    BinOp::Lt,
+                    Expr::var("i"),
+                    Expr::len(Expr::var("a")),
+                )),
+                then: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+                else_: vec![Stmt::Return(Expr::index(Expr::var("a"), Expr::var("i")))],
+            }],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("return a[i];"), "{js}");
+    }
+
+    #[test]
+    fn guard_does_not_leak_after_if() {
+        let f = Func::new_export(
+            "bad",
+            vec![Param::new("a", Ty::U8Arr, Policy::Strict)],
+            Ty::U8,
+            vec![
+                Stmt::Var("i".into(), Expr::int(0, Ty::U32)),
+                Stmt::If {
+                    cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                    then: vec![],
+                    else_: vec![],
+                },
+                Stmt::index_set(Expr::var("a"), Expr::var("i"), Expr::int(1, Ty::U8)),
+                Stmt::Return(Expr::int(0, Ty::U8)),
+            ],
+        );
+        assert!(matches!(
+            emit_function(&f),
+            Err(CompileError::IndexNotProven { .. })
+        ));
+    }
+
+    #[test]
+    fn guard_survives_when_other_branch_returns() {
+        let f = Func::new_export(
+            "read",
+            vec![Param::new("a", Ty::U8Arr, Policy::Strict)],
+            Ty::U8,
+            vec![
+                Stmt::Var("i".into(), Expr::int(0, Ty::U32)),
+                Stmt::If {
+                    cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                    then: vec![],
+                    else_: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+                },
+                Stmt::index_set(Expr::var("a"), Expr::var("i"), Expr::int(1, Ty::U8)),
+                Stmt::Return(Expr::int(0, Ty::U8)),
+            ],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("a[i] = 1;"), "{js}");
+    }
+
+    #[test]
+    fn assignment_invalidates_guard_proof() {
+        let f = Func::new_export(
+            "bad",
+            vec![Param::new("a", Ty::U8Arr, Policy::Strict)],
+            Ty::U8,
+            vec![
+                Stmt::Var("i".into(), Expr::int(0, Ty::U32)),
+                Stmt::If {
+                    cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                    then: vec![
+                        Stmt::Assign("i".into(), Expr::int(0, Ty::U32)),
+                        Stmt::index_set(Expr::var("a"), Expr::var("i"), Expr::int(1, Ty::U8)),
+                    ],
+                    else_: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+                },
+                Stmt::Return(Expr::int(0, Ty::U8)),
+            ],
+        );
+        assert!(matches!(
+            emit_function(&f),
+            Err(CompileError::IndexNotProven { .. })
+        ));
+    }
+
+    #[test]
+    fn while_body_assignment_invalidates_outer_guard() {
+        let f = Func::new_export(
+            "bad",
+            vec![Param::new("a", Ty::U8Arr, Policy::Strict)],
+            Ty::U8,
+            vec![
+                Stmt::Var("i".into(), Expr::int(0, Ty::U32)),
+                Stmt::If {
+                    cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                    then: vec![
+                        Stmt::While {
+                            cond: Expr::bool(false),
+                            body: vec![Stmt::Assign("i".into(), Expr::int(0, Ty::U32))],
+                        },
+                        Stmt::index_set(Expr::var("a"), Expr::var("i"), Expr::int(1, Ty::U8)),
+                    ],
+                    else_: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+                },
+                Stmt::Return(Expr::int(0, Ty::U8)),
+            ],
+        );
+        assert!(matches!(
+            emit_function(&f),
+            Err(CompileError::IndexNotProven { .. })
+        ));
+    }
+
+    #[test]
+    fn for_body_assignment_invalidates_outer_guard() {
+        let f = Func::new_export(
+            "bad",
+            vec![Param::new("a", Ty::U8Arr, Policy::Strict)],
+            Ty::U8,
+            vec![
+                Stmt::Var("i".into(), Expr::int(0, Ty::U32)),
+                Stmt::If {
+                    cond: Expr::bin(BinOp::Lt, Expr::var("i"), Expr::len(Expr::var("a"))),
+                    then: vec![
+                        Stmt::For {
+                            var: "j".into(),
+                            start: Expr::int(0, Ty::U32),
+                            end: Expr::int(1, Ty::U32),
+                            body: vec![Stmt::Assign("i".into(), Expr::int(0, Ty::U32))],
+                        },
+                        Stmt::index_set(Expr::var("a"), Expr::var("i"), Expr::int(1, Ty::U8)),
+                    ],
+                    else_: vec![Stmt::Return(Expr::int(0, Ty::U8))],
+                },
+                Stmt::Return(Expr::int(0, Ty::U8)),
+            ],
+        );
+        assert!(matches!(
+            emit_function(&f),
+            Err(CompileError::IndexNotProven { .. })
+        ));
+    }
+
+    #[test]
+    fn break_and_continue_are_errors_outside_loops() {
+        let break_fn = Func::new_export(
+            "b",
+            vec![],
+            Ty::I32,
+            vec![Stmt::Break, Stmt::Return(Expr::int(0, Ty::I32))],
+        );
+        assert!(matches!(
+            emit_function(&break_fn),
+            Err(CompileError::BreakOutsideLoop)
+        ));
+
+        let continue_fn = Func::new_export(
+            "c",
+            vec![],
+            Ty::I32,
+            vec![Stmt::Continue, Stmt::Return(Expr::int(0, Ty::I32))],
+        );
+        assert!(matches!(
+            emit_function(&continue_fn),
+            Err(CompileError::ContinueOutsideLoop)
+        ));
+    }
+
+    #[test]
+    fn break_and_continue_are_emitted_inside_loops() {
+        let f = Func::new_export(
+            "loops",
+            vec![],
+            Ty::I32,
+            vec![
+                Stmt::For {
+                    var: "i".into(),
+                    start: Expr::int(0, Ty::I32),
+                    end: Expr::int(3, Ty::I32),
+                    body: vec![Stmt::Break],
+                },
+                Stmt::For {
+                    var: "i".into(),
+                    start: Expr::int(0, Ty::I32),
+                    end: Expr::int(3, Ty::I32),
+                    body: vec![Stmt::Continue],
+                },
+                Stmt::Return(Expr::int(0, Ty::I32)),
+            ],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("break;"), "{js}");
+        assert!(js.contains("continue;"), "{js}");
+    }
+
+    #[test]
+    fn if_and_while_conditions_must_be_bool() {
+        let if_fn = Func::new_export(
+            "bad_if",
+            vec![],
+            Ty::I32,
+            vec![Stmt::If {
+                cond: Expr::int(1, Ty::I32),
+                then: vec![Stmt::Return(Expr::int(0, Ty::I32))],
+                else_: vec![],
+            }],
+        );
+        assert!(matches!(
+            emit_function(&if_fn),
+            Err(CompileError::ConditionNotBool(Ty::I32))
+        ));
+
+        let while_fn = Func::new_export(
+            "bad_while",
+            vec![],
+            Ty::I32,
+            vec![
+                Stmt::While {
+                    cond: Expr::int(1, Ty::I32),
+                    body: vec![Stmt::Break],
+                },
+                Stmt::Return(Expr::int(0, Ty::I32)),
+            ],
+        );
+        assert!(matches!(
+            emit_function(&while_fn),
+            Err(CompileError::ConditionNotBool(Ty::I32))
+        ));
+    }
+
+    #[test]
+    fn non_proven_divisor_uses_helper() {
+        let f = Func::new_export(
+            "div",
+            vec![
+                Param::new("a", Ty::I32, Policy::Strict),
+                Param::new("b", Ty::I32, Policy::Strict),
+            ],
+            Ty::I32,
+            vec![Stmt::Return(Expr::bin(
+                BinOp::Div,
+                Expr::var("a"),
+                Expr::var("b"),
+            ))],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("function $comet_div(a, b)"), "{js}");
+        assert!(js.contains("return ($comet_div(a, b) | 0);"), "{js}");
+    }
+
+    #[test]
+    fn proven_nonzero_divisor_elides_helper() {
+        let f = Func::new_export(
+            "div",
+            vec![
+                Param::new("a", Ty::I32, Policy::Strict),
+                Param::new("b", Ty::I32, Policy::Refine(1, 10)),
+            ],
+            Ty::I32,
+            vec![Stmt::Return(Expr::bin(
+                BinOp::Div,
+                Expr::var("a"),
+                Expr::var("b"),
+            ))],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(!js.contains("$comet_div"), "{js}");
+        assert!(js.contains("return ((a / b) | 0);"), "{js}");
+    }
+
+    #[test]
+    fn nonzero_guard_elides_helper_for_unsigned() {
+        let f = Func::new_export(
+            "div",
+            vec![
+                Param::new("a", Ty::U32, Policy::Strict),
+                Param::new("b", Ty::U32, Policy::Strict),
+            ],
+            Ty::U32,
+            vec![Stmt::If {
+                cond: Expr::bin(BinOp::Ne, Expr::var("b"), Expr::int(0, Ty::U32)),
+                then: vec![Stmt::Return(Expr::bin(
+                    BinOp::Div,
+                    Expr::var("a"),
+                    Expr::var("b"),
+                ))],
+                else_: vec![Stmt::Return(Expr::int(0, Ty::U32))],
+            }],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(!js.contains("$comet_div"), "{js}");
+        assert!(js.contains("return ((a / b) >>> 0);"), "{js}");
+    }
+
+    #[test]
+    fn constant_zero_divisor_is_error() {
+        let f = Func::new_export(
+            "div",
+            vec![Param::new("a", Ty::I32, Policy::Strict)],
+            Ty::I32,
+            vec![Stmt::Return(Expr::bin(
+                BinOp::Div,
+                Expr::var("a"),
+                Expr::int(0, Ty::I32),
+            ))],
+        );
+        assert!(matches!(
+            emit_function(&f),
+            Err(CompileError::DivisionByZero)
+        ));
+    }
+
+    #[test]
+    fn remainder_uses_helper() {
+        let f = Func::new_export(
+            "rem",
+            vec![
+                Param::new("a", Ty::I32, Policy::Strict),
+                Param::new("b", Ty::I32, Policy::Strict),
+            ],
+            Ty::I32,
+            vec![Stmt::Return(Expr::bin(
+                BinOp::Rem,
+                Expr::var("a"),
+                Expr::var("b"),
+            ))],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("function $comet_rem(a, b)"), "{js}");
+        assert!(js.contains("return ($comet_rem(a, b) | 0);"), "{js}");
+    }
+
+    #[test]
+    fn if_without_else_falls_through() {
+        let f = Func::new_export(
+            "f",
+            vec![Param::new("x", Ty::I32, Policy::Wrap)],
+            Ty::I32,
+            vec![
+                Stmt::If {
+                    cond: Expr::bin(BinOp::Lt, Expr::var("x"), Expr::int(1, Ty::I32)),
+                    then: vec![Stmt::Return(Expr::int(0, Ty::I32))],
+                    else_: vec![],
+                },
+                Stmt::Return(Expr::var("x")),
+            ],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("if ((x < 1))"), "{js}");
+        assert!(js.contains("return x;"), "{js}");
+    }
+
+    #[test]
+    fn logical_not_is_emitted() {
+        let f = Func::new_export(
+            "not",
+            vec![Param::new("b", Ty::Bool, Policy::Strict)],
+            Ty::Bool,
+            vec![Stmt::Return(Expr::logical_not(Expr::var("b")))],
+        );
+        let js = emit_function(&f).unwrap();
+        assert!(js.contains("return (!b);"), "{js}");
     }
 }

@@ -18,6 +18,9 @@ benchmark betikleri `docs/tests` altindadir.
   diliminin kapsami, kanit kurallari ve sinirlari.
 - `decisions/0002-restricted-rust-frontend.md`: kisitli Rust sozdizimi on
   yuzunun kapsami, indirme kurallari ve sinirlari.
+- `decisions/0003-control-flow-slice.md`: `if/else`, `while`, `break/continue`,
+  karsilastirma/mantiksal operatorler, bolme/mod ve guard tabanli indeks
+  kanitinin kapsami ve sinirlari.
 
 ## Calistirma
 
