@@ -147,6 +147,8 @@ Kayan nokta `/` ve `%` dogrudan JS operatorleridir; `f32` sonucu
 - `docs/examples/demo.rs` on yuzden gecirildiginde uretilen JS, elle kurulmus
   IR demosunun ciktisiyla birebir ayni
   (`frontend::tests::demo_matches_hand_built_ir`).
+- Kontrol akisi performans olcumu: `docs/tests/bench-control.mjs`; sonuclar
+  `docs/benchmarks/control-flow-baseline.md`.
 
 ## Riskler ve sinirlar
 
@@ -159,7 +161,10 @@ Kayan nokta `/` ve `%` dogrudan JS operatorleridir; `f32` sonucu
 - `break`/`continue` etiketleri, `loop`, `match`, `if let` ve deger ureten
   `if`/`while` yoktur.
 - Bolme helper'i sicak yolda ek bir fonksiyon cagrisi ve sifir kontrolu
-  getirir. Kanitli sifir-disi bolmelerde helper elenir.
+  getirir. Olcumde helper cagrisi elle yazilmis helper ile paritede; asil
+  maliyet sifir kontrolu ve bolme/mod islemi. Bkz.
+  `docs/benchmarks/control-flow-baseline.md`. Kanitli sifir-disi bolmelerde
+  helper elenir.
 - Comet'in tam sayi tasma davranisi Rust'tan farklidir: wrapping'dir.
   Ayni kaynak dosyanin dogrudan `rustc` ile ayni sonucu vermesi beklenmez.
 - Struct dizisi hala `Trusted` sinirda sekil dogrulamasi olmadan kullanilir.

@@ -26,6 +26,7 @@ cargo run -- dev/out/generated.mjs
 cargo run -- docs/examples/demo.rs dev/out/generated.mjs
 cargo run -- --ir-demo dev/out/ir-demo.mjs
 node docs/tests/semantics.mjs
+node docs/tests/bench-control.mjs
 ```
 
 `--ir-demo` elle kurulmus IR demosunu kullanir. Iki ciktinin ayni olmasi
@@ -89,6 +90,11 @@ reddedilir. Tam sayi `/` ve `%` sifira bolmede helper ile `RangeError`
 firlatir; kanitli sifir-disi bolmeler helper'siz uretilir. Tasma davranisi
 wrapping'dir ve Rust'tan bilincli olarak farklidir.
 
+Kontrol akisi diliminin performans olcumu, uretilen kodun elle yazilmis
+guard'li JS ile paritede oldugunu gosterdi. Olculebilir maliyet codegen
+biciminden degil, sinir guard'larindan ve sifir kontrolunden geliyor:
+`docs/benchmarks/control-flow-baseline.md`.
+
 Ayrintilar: `docs/decisions/0002-restricted-rust-frontend.md` ve
 `docs/decisions/0003-control-flow-slice.md`.
 
@@ -107,6 +113,8 @@ Ayrintilar: `docs/decisions/0002-restricted-rust-frontend.md` ve
 - Kontrol akisi: tamam (`if/else`, `while`, `break/continue`, karsilastirma ve
   mantiksal operatorler, bolme/mod, dal bazli aralik birlesimi, guard tabanli
   indeks kaniti). Bkz. `docs/decisions/0003-control-flow-slice.md`.
+- Kontrol akisi performans olcumu: tamam (`docs/tests/bench-control.mjs`,
+  `docs/benchmarks/control-flow-baseline.md`).
 - Guard kanitini genisletme: `a.len() - 1`, cast'li indeks ve iki parcali
   sifir-disi araliklar.
 - Parametre bazli politika attribute'lari (`#[comet::wrap(param)]` vb.).
